@@ -162,6 +162,11 @@
 #include "SumatraTest.h"
 #include "Cli.h"
 
+#if defined(__linux__) && !OS_WASM
+extern "C" void SetLinuxUiMetrics(float scale, float lines, bool render, bool damage, bool gl);
+static float linuxUiScale = 1.f;
+#endif
+
 RenderCache* gRenderCache = nullptr;
 static Flags* gFlags = nullptr;
 
@@ -2353,6 +2358,10 @@ static MainWindow* LoadDocumentFinish(MainWindow* win, Str fullPath, DocControll
             int winDpi = std::max(AppShellWindowDpi(win), 1);
             dpi = (gSettings->customScreenDPI * 96 + winDpi / 2) / winDpi;
         }
+#if defined(__linux__) && !OS_WASM
+        // Keep the same physical page size at a fixed document zoom.
+        dpi = std::max(1, (int)roundf(dpi / linuxUiScale));
+#endif
         dm->SetInitialViewSettings(displayMode, ss.page, win->GetViewPortSize(), dpi);
         // SetInitialViewSettings() has just taken the direction from the
         // engine. A document that states its own keeps it: a remembered
@@ -2617,6 +2626,12 @@ void PlaceMainWindow(MainWindow* win, SessionData* data, PlaceWindowWhen when) {
     }
 #endif
     bool maximize = windowState == WIN_STATE_MAXIMIZED;
+#if defined(__linux__) && !OS_WASM
+    // Start regular reader windows maximized, preserving explicit geometry.
+    if (!fixedPos) {
+        maximize = true;
+    }
+#endif
     if (when == PlaceWindowWhen::Later) {
         PlaceMainWindowLater(win, pos, maximize);
         return;
@@ -8867,6 +8882,11 @@ int GpuiMain(int argc, char** argv) {
         }
     }
     LoadSettings();
+#if defined(__linux__) && !OS_WASM
+    linuxUiScale = std::clamp(gSettings->uiScalePercent, 100, 300) / 100.f;
+    SetLinuxUiMetrics(linuxUiScale, (float)std::clamp(gSettings->wheelScrollLines, 1, 20),
+                      gSettings->useXRender, gSettings->partialRedraw, gSettings->useOpenGL);
+#endif
 #if IS_DEBUG && !OS_WASM
     if (gFlags->testExtractPage) {
         TestExtractPages(*gFlags);

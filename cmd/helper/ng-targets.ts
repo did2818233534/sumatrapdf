@@ -713,7 +713,7 @@ export const targets: Target[] = [
   {
     name: "gpui",
     kind: "staticlib",
-    sources: ["ext/gpui/gpui.cpp", "ext/gpui/quickjs/quickjs.c"],
+    sources: [process.platform === "linux" ? "out/local/gpui.cpp" : "ext/gpui/gpui.cpp", ...(process.platform === "linux" ? ["src/ng/linux/PresentGL.cpp"] : []), "ext/gpui/quickjs/quickjs.c"],
     includes: ["ext/gpui"],
     // gpui.cpp compiles without exceptions and RTTI; the platform half it
     // selects comes from GPUI_OS_* which it derives from the compiler macros.

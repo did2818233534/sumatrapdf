@@ -1,0 +1,13 @@
+UiScalePercent = 200
+UIFontSize = 15
+TreeFontSize = 15
+ToolbarSize = 18
+SmoothScroll = true
+SmoothScrollRate = 120
+DirectWheel = true
+WheelScrollLines = 6
+ScrollLineAmount = 8
+UseXRender = true
+PartialRedraw = true
+UseOpenGL = true
+CheckForUpdates = false

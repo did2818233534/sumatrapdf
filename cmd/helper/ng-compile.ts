@@ -404,6 +404,7 @@ function linuxDeps(): { cflags: string[]; libs: string[] } {
   const cflags = pkgConfig("--cflags", linuxPkgs);
   cflags.push("-DSUMATRA_HAVE_OPENSSL=1");
   const libs = pkgConfig("--libs", linuxPkgs);
+  libs.push("-lGL");
   const curl = Bun.spawnSync(["pkg-config", "--exists", "libcurl"], { stdout: "pipe", stderr: "pipe" });
   if (curl.exitCode === 0) {
     cflags.push(...pkgConfig("--cflags", ["libcurl"]), "-DGPUI_HAVE_CURL=1");

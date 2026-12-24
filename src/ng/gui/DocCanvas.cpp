@@ -199,18 +199,29 @@ static gp::RenderImage* RenderImageFromBgraPixmap(gp::PaintApp* pa, Pixmap* px) 
     if (total > INT_MAX) {
         return nullptr;
     }
+    // GPUI copies packed premultiplied BGRA into its own surface.
+    bool copyRows = isBgra && px->hasAlpha && px->premultiplied;
+    if (copyRows && px->stride == w * 4) {
+        return gp::RenderImageFromBgra(pa, px->data, w, h);
+    }
     u8* buf = (u8*)malloc((size_t)total);
     if (!buf) {
         return nullptr;
     }
     // an opaque pixmap may have anything in its alpha bytes (a DIB's are 0),
     // and one with alpha is not always premultiplied
-    bool copyRows = isBgra && px->hasAlpha && px->premultiplied;
     for (int y = 0; y < h; y++) {
         const u8* src = px->data + ((size_t)y * px->stride);
         u8* dst = buf + ((size_t)y * w * 4);
         if (copyRows) {
             memcpy(dst, src, (size_t)w * 4);
+            continue;
+        }
+        if (isBgra && !px->hasAlpha) {
+            memcpy(dst, src, (size_t)w * 4);
+            for (int x = 0; x < w; x++) {
+                dst[4 * x + 3] = 0xff;
+            }
             continue;
         }
         int srcBpp = isBgra ? 4 : 3;
@@ -250,7 +261,7 @@ double CanvasFirstPaintMs() {
     return gFirstTilePaintMs;
 }
 
-bool CanvasDrawTile(gp::PaintCtx* ctx, BitmapCacheEntry* entry, Rect target, Rect source, bool mirrored) {
+bool CanvasDrawTile(gp::PaintCtx* ctx, BitmapCacheEntry* entry, Rect target, Rect source, Rect tile, bool mirrored) {
     if (!ctx || !entry || !entry->bitmap) {
         return false;
     }
@@ -293,6 +304,12 @@ bool CanvasDrawTile(gp::PaintCtx* ctx, BitmapCacheEntry* entry, Rect target, Rec
     image.y = clip.y - ((float)source.y * sy * gFrame.k);
     image.w = (float)bmpSize.dx * sx * gFrame.k;
     image.h = (float)bmpSize.dy * sy * gFrame.k;
+#if defined(__linux__) && !OS_WASM
+    // Keep the transform stable when clipping changes at the viewport edges.
+    if (!mirrored && tile.dx == bmpSize.dx && tile.dy == bmpSize.dy) {
+        image = ToCanvas(tile);
+    }
+#endif
     gp::RenderImageDraw(ctx, img, clip, image, 0, 0, false);
     return true;
 }
@@ -1130,7 +1147,7 @@ void DocCanvasSmoothScrollFrame(MainWindow* win, double elapsedMs) {
     }
 }
 
-void CanvasOnVScroll(MainWindow* win, ScrollMsg msg, int nTrackPos) {
+static void ScrollVertical(MainWindow* win, ScrollMsg msg, int nTrackPos, bool direct, int steps = 1) {
     DisplayModel* dm = win->AsFixed();
     if (!dm) {
         return;
@@ -1143,6 +1160,7 @@ void CanvasOnVScroll(MainWindow* win, ScrollMsg msg, int nTrackPos) {
     bool singlePageWithScrollbar = gSettings->scrollbarInSinglePage && dmIsSinglePage;
 
     int lineHeight = DpiScale(ScrollLineAmount(gSettings->scrollLineAmount));
+    lineHeight *= steps;
     bool isFitPage = (kZoomFitPage == ctrl->GetZoomVirtual());
     if (!IsContinuous(ctrl->GetDisplayMode()) && isFitPage) {
         lineHeight = 1;
@@ -1157,7 +1175,7 @@ void CanvasOnVScroll(MainWindow* win, ScrollMsg msg, int nTrackPos) {
     // SmoothScroll eases wheel input and arrow-key / scrollbar line steps
     // (issue #4662). Page-up/down and thumb stay instant.
     bool isLineScroll = (msg == ScrollMsg::LineUp || msg == ScrollMsg::LineDown);
-    bool useSmoothScroll = gSettings->smoothScroll && (gInMouseWheelScroll || isLineScroll);
+    bool useSmoothScroll = !direct && gSettings->smoothScroll && (gInMouseWheelScroll || isLineScroll);
     // step from the pending target, not the lagging view position (issue #5857)
     if (useSmoothScroll && win->scrollAnimActive) {
         si.nPos = win->scrollTargetY;
@@ -1316,6 +1334,10 @@ void CanvasOnVScroll(MainWindow* win, ScrollMsg msg, int nTrackPos) {
         OnDocumentVerticalScrollIntent(win, scrollDown);
     }
     ReadAloudOnUserViewChanged(win);
+}
+
+void CanvasOnVScroll(MainWindow* win, ScrollMsg msg, int nTrackPos) {
+    ScrollVertical(win, msg, nTrackPos, false);
 }
 
 void CanvasOnHScroll(MainWindow* win, ScrollMsg msg, int nTrackPos) {
@@ -1485,7 +1507,8 @@ static bool RefHoverTakesWheel(MainWindow* win, int delta, bool isCtrl, bool isS
 // vertical scrollbar is an element of its own here and says so itself
 static bool gWheelOverVScrollbar = false;
 
-static void CanvasOnMouseWheel(MainWindow* win, int delta, bool isCtrl, bool isShift, bool isAlt, Point pt) {
+static void CanvasOnMouseWheel(MainWindow* win, int delta, bool isCtrl, bool isShift, bool isAlt, Point pt,
+                               bool direct = false) {
     // ignore wheel events while middle-button drag-scrolling is active
     if (MouseAction::Scrolling == win->mouseAction) {
         return;
@@ -1637,18 +1660,24 @@ static void CanvasOnMouseWheel(MainWindow* win, int delta, bool isCtrl, bool isS
     // alt while scrolling scrolls by half a page per tick, useful for
     // browsing long files
     if (isAlt) {
-        CanvasOnVScroll(win, delta > 0 ? ScrollMsg::HalfPageUp : ScrollMsg::HalfPageDown);
+        ScrollVertical(win, delta > 0 ? ScrollMsg::HalfPageUp : ScrollMsg::HalfPageDown, 0, direct);
         return;
     }
 
     if (gSettings->fastScrollOverScrollbar) {
         // scroll faster if the cursor is over the scroll bar
         if (gWheelOverVScrollbar) {
-            CanvasOnVScroll(win, delta > 0 ? ScrollMsg::HalfPageUp : ScrollMsg::HalfPageDown);
+            ScrollVertical(win, delta > 0 ? ScrollMsg::HalfPageUp : ScrollMsg::HalfPageDown, 0, direct);
             return;
         }
     }
 
+#if defined(__linux__) && !OS_WASM
+    // Only scale discrete line scrolling, after zoom and page-turn handling.
+    if (delta % kWheelDelta == 0) {
+        delta = delta / 3 * std::clamp(gSettings->wheelScrollLines, 1, 20);
+    }
+#endif
     win->wheelAccumDelta += delta;
     // Unshifted wheel follows the rotated stack. Shift+wheel stays the other axis.
     if (dm && dm->ScrollFollowsRotation() && (!hScroll || dm->ContentScrollHorizontal())) {
@@ -1684,13 +1713,22 @@ static void CanvasOnMouseWheel(MainWindow* win, int delta, bool isCtrl, bool isS
     // move anything" has to ask the target (orig's WheelScrollPosOrTarget)
     int prevScrollPos = WheelScrollPosOrTarget(win);
 
+    // Apply one continuous wheel movement with a single viewport update.
+    if (isCont && !hScroll && direct && gDeltaPerLine > 0) {
+        int steps = win->wheelAccumDelta / gDeltaPerLine;
+        win->wheelAccumDelta %= gDeltaPerLine;
+        if (steps) {
+            ScrollVertical(win, steps < 0 ? ScrollMsg::LineDown : ScrollMsg::LineUp, 0, true, abs(steps));
+        }
+        return;
+    }
     bool didScrollByLine = false;
     if (win->wheelAccumDelta < 0) {
         while (win->wheelAccumDelta <= -gDeltaPerLine) {
             if (hScroll) {
                 CanvasOnHScroll(win, ScrollMsg::LineRight);
             } else {
-                CanvasOnVScroll(win, ScrollMsg::LineDown);
+                ScrollVertical(win, ScrollMsg::LineDown, 0, direct);
             }
             win->wheelAccumDelta += gDeltaPerLine;
             didScrollByLine = true;
@@ -1700,7 +1738,7 @@ static void CanvasOnMouseWheel(MainWindow* win, int delta, bool isCtrl, bool isS
             if (hScroll) {
                 CanvasOnHScroll(win, ScrollMsg::LineLeft);
             } else {
-                CanvasOnVScroll(win, ScrollMsg::LineUp);
+                ScrollVertical(win, ScrollMsg::LineUp, 0, direct);
             }
             win->wheelAccumDelta -= gDeltaPerLine;
             didScrollByLine = true;
@@ -4081,7 +4119,21 @@ void DocCanvasView::OnWheel(DocCanvasView* self, gp::Ctx* cx, const gp::ScrollWh
         isCtrl = true;
     }
     if (delta != 0) {
-        CanvasOnMouseWheel(win, delta, isCtrl, isShift, ev->modifiers.alt, pt);
+        bool direct = false;
+#if defined(__linux__) && !OS_WASM
+        direct = gSettings->directWheel && !ev->precise;
+        bool startedIdle = !win->scrollAnimActive && !isCtrl && !isShift && !ev->modifiers.alt;
+#endif
+        CanvasOnMouseWheel(win, delta, isCtrl, isShift, ev->modifiers.alt, pt, direct);
+#if defined(__linux__) && !OS_WASM
+        // Paint the first step with this input event, after all lines of the
+        // notch have been accumulated. Continuous input keeps its frame clock.
+        if (startedIdle && IsMainWindowValid(win) && win->scrollAnimActive && gSettings->smoothScrollRate > 24) {
+            double period = gp::PlatDisplayRefreshPeriod(gp::PlatWindowDisplay(cx->win));
+            double leadMs = period > 0 ? period * 1000.0 : 1000.0 / 120.0;
+            DocCanvasSmoothScrollFrame(win, std::min(leadMs, 1000.0 / gSettings->smoothScrollRate));
+        }
+#endif
     }
     // a zoom gesture doesn't pan
     if (deltaX != 0 && !isCtrl) {

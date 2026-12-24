@@ -1,0 +1,758 @@
+--- gpui.cpp
++++ gpui.cpp
+@@ -1,3 +1,21 @@
++#if defined(__linux__) && !defined(__EMSCRIPTEN__)
++static float xUiScale = 1.f;
++static float xWheelLines = 3.f;
++static bool xUseRender = true;
++static bool xUseDamage = true;
++extern "C" bool LinuxPresentGL(void**, void*, unsigned long, unsigned long, int, int);
++extern "C" void LinuxFreeGL(void*);
++static bool xUseGL;
++extern "C" void SetLinuxUiMetrics(float scale, float lines, bool render, bool damage, bool gl) {
++    xUseGL = gl;
++    xUseRender = render;
++    xUseDamage = damage;
++    xUiScale = scale;
++    xWheelLines = lines;
++}
++static int ToDip(int v) { return int(v / xUiScale + (v < 0 ? -.5f : .5f)); }
++static int ToPixel(int v) { return int(v * xUiScale + (v < 0 ? -.5f : .5f)); }
++#endif
+ #define GPUI_INCLUDE_PRIVATE_API 1
+ #include "gpui.h"
+ 
+@@ -12360,6 +12378,8 @@
+ }
+ 
+ struct LayoutCache {
++    float lastW = -1, lastH = -1;
++    bool reuseLayout = false, lastBaseline = false;
+     taffy::TaffyTree tree;
+     bool ready = false;
+     taffy::NodeId root = {};
+@@ -13648,6 +13668,7 @@
+ }
+ 
+ static void LayoutCacheReset(LayoutCache* lc) {
++    lc->reuseLayout = false;
+     lc->tree.Clear();
+     lc->spare.len = 0;
+     for (int i = 0; i < len(lc->pool); i++) {
+@@ -14400,9 +14421,17 @@
+     }
+ 
+     LayoutMeasureCtx mc = {ctx, lc->tree.calc};
+-    lc->tree.ComputeLayoutWithMeasure(
+-        root, space, LayoutMeasure, &mc,
+-        sc.hasBaseline ? LayoutFirstBaseline : nullptr);
++    bool cacheable = outer && !minContent && lc != &gMeasureCache;
++    if (!cacheable || !lc->reuseLayout || lc->lastW != availW || lc->lastH != availH ||
++        lc->lastBaseline != sc.hasBaseline || lc->tree.Dirty(root)) {
++        lc->tree.ComputeLayoutWithMeasure(
++            root, space, LayoutMeasure, &mc,
++            sc.hasBaseline ? LayoutFirstBaseline : nullptr);
++    }
++    lc->lastW = availW;
++    lc->lastH = availH;
++    lc->lastBaseline = sc.hasBaseline;
++    lc->reuseLayout = cacheable;
+ 
+     WriteBackEl(lc, ctx, e, x, y);
+ 
+@@ -21425,6 +21454,12 @@
+     return id;
+ }
+ 
++// The Linux backing surface persists until the window changes size.
++static thread_local PaintCtx* xFrameCtx = nullptr;
++static thread_local Bounds xDamage;
++static thread_local bool xHasDamage = false;
++static bool LinuxMovePixels(PaintCtx*, Bounds, float, float);
++static bool LinuxOpaqueImage(RenderImage*);
+ bool PaintSceneFinish(PaintCtx* ctx, bool replayUnchanged) {
+     if (ctx && ctx->sceneReplayOnly) {
+         bool drawn = scene::ReplayAnimated(ctx);
+@@ -21436,6 +21471,10 @@
+     }
+     Bounds damage = {};
+     bool draw = scene::FrameEnd(ctx, &damage);
++    if (ctx == xFrameCtx && !replayUnchanged) {
++        xDamage = damage;
++        xHasDamage = true;
++    }
+     if (draw) {
+         if (!scene::ReplayScroll(ctx)) {
+             scene::Replay(ctx, &damage);
+@@ -23696,6 +23735,57 @@
+     return plan;
+ }
+ 
++// A PDF tile can be clipped differently on every frame. Match its immutable
++// source and translation, then retain only the unobscured interior.
++static Bounds VisibleTile(const Vec<Prim>& list, int idx) {
++    Bounds r = Intersect(list[idx].bbox, list[idx].imageBounds);
++    for (int j=idx+1; j<len(list); j++) {
++        if (list[j].kind==kPScroll) continue;
++        Bounds t = Intersect(r,list[j].bbox);
++        if (t.w<=0 || t.h<=0) continue;
++        Bounds sides[] = {{r.x,r.y,t.x-r.x,r.h},{t.Right(),r.y,r.Right()-t.Right(),r.h},
++                          {r.x,r.y,r.w,t.y-r.y},{r.x,t.Bottom(),r.w,r.Bottom()-t.Bottom()}};
++        r = {};
++        for (auto b:sides) if (b.w*b.h>r.w*r.h) r=b;
++    }
++    return r;
++}
++
++static ScrollPlan TilePlan(Bounds damage) {
++    ScrollPlan plan;
++    Bounds kept = {};
++    float step = 0;
++    for (int i=0;i<len(gCur);i++) {
++        const auto& p=gCur[i];
++        if (p.kind!=kPImage || !p.resourceGeneration || p.e0 || p.e2 ||
++            p.bbox.w*p.bbox.h<65536 || !LinuxOpaqueImage((RenderImage*)p.ref)) continue;
++        for(int j=0;j<len(gPrev);j++) {
++            const auto& old=gPrev[j];
++            if(old.kind!=kPImage || old.resourceGeneration!=p.resourceGeneration ||
++               old.e0 || old.e2 || old.e1!=p.e1 || old.imageBounds.x!=p.imageBounds.x ||
++               old.imageBounds.w!=p.imageBounds.w || old.imageBounds.h!=p.imageBounds.h) continue;
++            float dy=p.imageBounds.y-old.imageBounds.y;
++            if (fabsf(dy)<.5f || fabsf(dy-roundf(dy))>.0001f) continue;
++            dy=roundf(dy);
++            Bounds before=VisibleTile(gPrev,j);
++            before.y+=dy;
++            Bounds hit=Intersect(Intersect(before,VisibleTile(gCur,i)),damage);
++            if (hit.w*hit.h>kept.w*kept.h) { kept=hit; step=dy; }
++        }
++    }
++    if (kept.w*kept.h<damage.w*damage.h*.15f || kept.w<12 || kept.h<12) return plan;
++    float x=ceilf(kept.x)+2, y=ceilf(kept.y)+2;
++    float right=floorf(kept.Right())-2, bottom=floorf(kept.Bottom())-2;
++    plan.clip={x, y-std::max(step,0.f), right-x, bottom-y+fabsf(step)};
++    plan.shiftY=step;
++    plan.want=true;
++    ScrollAddRect(&plan,{damage.x,damage.y,damage.w,y-damage.y});
++    ScrollAddRect(&plan,{damage.x,bottom,damage.w,damage.Bottom()-bottom});
++    ScrollAddRect(&plan,{damage.x,y,x-damage.x,bottom-y});
++    ScrollAddRect(&plan,{right,y,damage.Right()-right,bottom-y});
++    return plan;
++}
++
+ static void ScrollCommit() {
+     if (!gActive) {
+         return;
+@@ -23717,7 +23807,7 @@
+         }
+     }
+     gActive->scrollSnaps[gActive->scrollSnapAt] = now;
+-    gActive->scrollSnapAt = (gActive->scrollSnapAt + 1) % 3;
++    gActive->scrollSnapAt = xFrameCtx ? 0 : (gActive->scrollSnapAt + 1) % 3;
+     gActive->scrollPlan = plan;
+ }
+ 
+@@ -23780,7 +23870,7 @@
+             changed = 0;
+         }
+     }
+-    if (!identical && gHavePrev && SceneDamageSupported()) {
++    if (!identical && gHavePrev && SceneDamageSupported() && ctx == xFrameCtx) {
+         changed = 0;
+         Bounds d = {};
+         BagBuild(gBagA, gPrev);
+@@ -23800,11 +23890,15 @@
+             d = Union(d, gPrev[i].bbox);
+         }
+         float scale = ctx && ctx->dpi > 0 ? ctx->dpi / 96.f : 1.f;
+-        dmg = Intersect(SnapOutToPixels(d, scale), whole);
++        // Reordering can affect the picture even when the multiset is identical.
++        if (changed && d.w > 0 && d.h > 0) {
++            d = {d.x-2, d.y-2, d.w+4, d.h+4};
++            dmg = Intersect(SnapOutToPixels(d, scale), whole);
++        }
+     }
+     gStats.primsChanged = changed;
+ 
+-    if (SceneDamageSupported() && !identical) {
++    if (SceneDamageSupported() && !identical && ctx != xFrameCtx) {
+         Bounds acc = dmg;
+         for (int i = 0; i < kBufferDepth; i++) {
+             acc = Union(acc, gDamageRing[i]);
+@@ -23828,7 +23922,12 @@
+     }
+ 
+     if (!skip) {
+-        ScrollCommit();
++        if (ctx==xFrameCtx && xUseDamage && gHavePrev && xUiScale==roundf(xUiScale)) {
++            gActive->scrollPlan=TilePlan(dmg);
++        } else {
++            ScrollCommit();
++            gActive->scrollPlan.want=false;
++        }
+     } else {
+ 
+         ScrollPlan* plan = &gActive->scrollPlan;
+@@ -24144,14 +24243,15 @@
+     gActive = s;
+     ScrollPlan plan = s->scrollPlan;
+     s->scrollPlan.want = false;
+-    if (!CanvasScrollRect(ctx, plan.clip.x, plan.clip.y, plan.clip.w,
+-                          plan.clip.h, plan.shiftX, plan.shiftY)) {
++    if (ctx != xFrameCtx || !xUseDamage ||
++        !LinuxMovePixels(ctx, plan.clip, plan.shiftX, plan.shiftY)) {
+         gStats.scrollRejects++;
+         return false;
+     }
+     for (int i = 0; i < plan.n; i++) {
+         Replay(ctx, &plan.rects[i]);
+     }
++    xDamage = Union(xDamage, plan.clip);
+     gStats.scrollBlits++;
+     ScrollVerify(ctx, plan.clip);
+     return true;
+@@ -33128,7 +33228,11 @@
+ static const float kWheelScrollLines = 3.f;
+ 
+ float WheelNotchPixels(const App* app) {
++    #if defined(__linux__) && !defined(__EMSCRIPTEN__)
++    return xWheelLines * RuntimeStyleNow(app).fontSize * kLineHeight;
++#else
+     return kWheelScrollLines * RuntimeStyleNow(app).fontSize * kLineHeight;
++#endif
+ }
+ 
+ TempStr WindowCaptureOkTemp(int pxW, int pxH, float scale, int windows,
+@@ -275580,6 +275684,26 @@
+     return RenderImageWithFrame(frame);
+ }
+ 
++static bool LinuxOpaqueImage(RenderImage* img) {
++    if (!img || len(img->frames)!=1) return false;
++    auto* surf = img->frames[0].surface;
++    if (!surf || cairo_image_surface_get_format(surf)!=CAIRO_FORMAT_ARGB32) return false;
++    static cairo_user_data_key_t opaqueKey;
++    static int yes=1, no=0;
++    if (void* cached = cairo_surface_get_user_data(surf,&opaqueKey)) return cached==&yes;
++    cairo_surface_flush(surf);
++    const auto* data = cairo_image_surface_get_data(surf);
++    int stride = cairo_image_surface_get_stride(surf);
++    bool solid = true;
++    for (int y=0; solid && y<img->frames[0].h; y++) {
++        const auto* row = (const uint32_t*)(data+y*stride);
++        for (int x=0;x<img->frames[0].w;x++)
++            if ((row[x]>>24)!=255) { solid=false; break; }
++    }
++    cairo_surface_set_user_data(surf,&opaqueKey,solid?&yes:&no,nullptr);
++    return solid;
++}
++
+ static cairo_surface_t* ImageSurface(ImageFrame* frame, bool grayscale) {
+     if (!frame || !frame->surface) {
+         return nullptr;
+@@ -275616,6 +275740,31 @@
+     frameIndex = RenderImageFrameIndex(img, frameIndex);
+     ImageFrame* frame = &img->frames[frameIndex];
+     cairo_surface_t* surface = ImageSurface(frame, grayscale);
++    // Upload large immutable tiles once per RenderImage, keeping the cached
++    // server pixmap alive exactly as long as its source surface.
++    static cairo_user_data_key_t tileKey;
++    cairo_surface_t* dest = cairo_get_target(cr);
++    if (surface && frame->w >= 256 && frame->h >= 256 &&
++        frame->w <= 8192 && frame->h <= 8192 &&
++        cairo_surface_get_type(dest) == CAIRO_SURFACE_TYPE_XLIB) {
++        auto* tile = (cairo_surface_t*)cairo_surface_get_user_data(surface, &tileKey);
++        if (!tile) {
++            tile = cairo_surface_create_similar(dest, CAIRO_CONTENT_COLOR_ALPHA, frame->w, frame->h);
++            cairo_surface_set_device_scale(tile, 1, 1);
++            cairo_t* upload = cairo_create(tile);
++            cairo_set_operator(upload, CAIRO_OPERATOR_SOURCE);
++            cairo_set_source_surface(upload, surface, 0, 0);
++            cairo_paint(upload);
++            bool ok = cairo_status(upload) == CAIRO_STATUS_SUCCESS;
++            cairo_destroy(upload);
++            if (!ok || cairo_surface_set_user_data(surface, &tileKey, tile,
++                    [](void* p){ cairo_surface_destroy((cairo_surface_t*)p); }) != CAIRO_STATUS_SUCCESS) {
++                cairo_surface_destroy(tile);
++                tile = nullptr;
++            }
++        }
++        if (tile) surface = tile;
++    }
+     if (!surface || frame->w <= 0 || frame->h <= 0) {
+         return;
+     }
+@@ -275640,7 +275789,18 @@
+     cairo_scale(cr, imageBounds.w / (double)frame->w,
+                 imageBounds.h / (double)frame->h);
+     cairo_set_source_surface(cr, surface, 0, 0);
+-    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
++    // Avoid blending adjacent glyph pixels on near-1:1 HiDPI page tiles.
++    double sx, sy;
++    cairo_surface_get_device_scale(cairo_get_target(cr), &sx, &sy);
++    bool native = sx > 1 && fabs(imageBounds.w * sx - frame->w) <= 2 &&
++                  fabs(imageBounds.h * sy - frame->h) <= 2;
++    // During zoom-out the cached larger PDF tile is a temporary preview.
++    // Avoid Cairo's expensive convolution fallback for server-side downscaling.
++    bool preview = frame->w >= 256 && frame->h >= 256 &&
++                   cairo_surface_get_type(surface) == CAIRO_SURFACE_TYPE_XLIB &&
++                   imageBounds.w * sx < frame->w && imageBounds.h * sy < frame->h;
++    cairo_pattern_set_filter(cairo_get_source(cr), native ? CAIRO_FILTER_NEAREST :
++                             preview ? CAIRO_FILTER_BILINEAR : CAIRO_FILTER_GOOD);
+     cairo_rectangle(cr, 0, 0, frame->w, frame->h);
+     cairo_clip(cr);
+     cairo_paint_with_alpha(cr, ctx->opacity < 0 ? 0 : ctx->opacity);
+@@ -275709,7 +275869,8 @@
+             break;
+     }
+ 
+-    return fontSize >= 18.f ? PANGO_WEIGHT_SEMIBOLD : PANGO_WEIGHT_NORMAL;
++    (void)fontSize;
++    return PANGO_WEIGHT_NORMAL;
+ }
+ 
+ TextLayout* TextLayoutShape(PaintCtx* ctx, Str s, float fontSize, float maxW,
+@@ -281729,7 +281890,7 @@
+ namespace gpui {
+ 
+ bool SceneDamageSupported() {
+-    return false;
++    return xUseDamage && xFrameCtx != nullptr;
+ }
+ 
+ }
+@@ -281896,6 +282057,9 @@
+     Str accessibilityTitle;
+     cairo_surface_t* surf = nullptr;
+     cairo_surface_t* back = nullptr;
++    void* glState = nullptr;
++    int retainedW = 0, retainedH = 0;
++    bool exposed = true;
+ #if defined(GPUI_HAVE_X11_NATIVE_OVERLAY)
+     LinuxNativeOverlay nativeOverlay;
+ #endif
+@@ -282428,6 +282592,37 @@
+ }
+ #endif
+ 
++static bool LinuxMovePixels(PaintCtx* ctx, Bounds clip, float dx, float dy) {
++    if (!ctx || !ctx->rt || !ctx->rt->cr || dx != 0 || dy == 0) return false;
++    auto* target = cairo_get_target(ctx->rt->cr);
++    int x = (int)roundf(clip.x*xUiScale), y = (int)roundf(clip.y*xUiScale);
++    int w = (int)roundf(clip.w*xUiScale), h = (int)roundf(clip.h*xUiScale);
++    int shift = (int)roundf(dy*xUiScale);
++    if (fabsf(shift-dy*xUiScale) > .001f || !shift || abs(shift)>=h ||
++        x<0 || y<0 || w<=0 || x+w>roundf(ctx->viewW*xUiScale) ||
++        y+h>roundf(ctx->viewH*xUiScale)) return false;
++    int from = y + (shift < 0 ? -shift : 0), to = from + shift, n = h-abs(shift);
++    cairo_surface_flush(target);
++    if (cairo_surface_get_type(target)==CAIRO_SURFACE_TYPE_XLIB) {
++        auto drawable = cairo_xlib_surface_get_drawable(target);
++        XGCValues v = {};
++        v.graphics_exposures = False;
++        GC gc = XCreateGC(gDpy, drawable, GCGraphicsExposures, &v);
++        if (!gc) return false;
++        XCopyArea(gDpy, drawable, drawable, gc, x, from, w, n, x, to);
++        XFreeGC(gDpy, gc);
++    } else if (cairo_surface_get_type(target)==CAIRO_SURFACE_TYPE_IMAGE) {
++        int stride = cairo_image_surface_get_stride(target);
++        auto* buf = cairo_image_surface_get_data(target) + 4*x;
++        for (int i=0;i<n;i++) {
++            int j = shift>0 ? n-1-i : i;
++            memmove(buf+(to+j)*stride, buf+(from+j)*stride, 4*w);
++        }
++    } else return false;
++    cairo_surface_mark_dirty_rectangle(target,x,to,w,n);
++    return true;
++}
++
+ static void EnsureSurfaces(Window* win) {
+     PlatWindow* pw = win->plat;
+     if (!pw || pw->pxW <= 0 || pw->pxH <= 0) {
+@@ -282440,15 +282635,31 @@
+         cairo_xlib_surface_set_size(pw->surf, pw->pxW, pw->pxH);
+     }
+     if (pw->back) {
+-        if (cairo_image_surface_get_width(pw->back) != pw->pxW ||
+-            cairo_image_surface_get_height(pw->back) != pw->pxH) {
++        if (pw->retainedW != pw->pxW || pw->retainedH != pw->pxH) {
++            LinuxFreeGL(pw->glState);
++            pw->glState = nullptr;
+             cairo_surface_destroy(pw->back);
+             pw->back = nullptr;
+         }
+     }
+     if (!pw->back) {
+-        pw->back =
+-            cairo_image_surface_create(CAIRO_FORMAT_RGB24, pw->pxW, pw->pxH);
++        pw->retainedW = pw->pxW;
++        pw->retainedH = pw->pxH;
++        pw->exposed = true;
++        scene::Invalidate(&win->paint);
++        int opcode, event, error;
++        if (xUseRender && XQueryExtension(gDpy, "RENDER", &opcode, &event, &error)) {
++            pw->back = cairo_surface_create_similar(pw->surf, CAIRO_CONTENT_COLOR, pw->pxW, pw->pxH);
++            if (cairo_surface_status(pw->back) != CAIRO_STATUS_SUCCESS ||
++                cairo_surface_get_type(pw->back) != CAIRO_SURFACE_TYPE_XLIB) {
++                cairo_surface_destroy(pw->back);
++                pw->back = nullptr;
++            }
++        }
++        if (!pw->back)
++            pw->back = cairo_image_surface_create(CAIRO_FORMAT_RGB24, pw->pxW, pw->pxH);
++        if (getenv("SUMATRA_FRAME_STATS"))
++            fprintf(stderr,"backend=%s\n", cairo_surface_get_type(pw->back)==CAIRO_SURFACE_TYPE_XLIB?"xrender":"cpu");
+     }
+ }
+ 
+@@ -282462,14 +282673,47 @@
+     if (!pw->surf || !pw->back) {
+         return;
+     }
+-    win->paint.dpi = 96;
++    win->paint.dpi = ToPixel(96);
+ #if defined(GPUI_HAVE_X11_NATIVE_OVERLAY)
+     pw->nativeOverlay.ready = false;
+ #endif
+-    WindowDrawFrame(win, pw->back, pw->pxW, pw->pxH, (float)pw->pxW,
+-                    (float)pw->pxH);
+-
+-    PresentX11Surface(pw->surf, pw->back);
++    xHasDamage = false;
++    xFrameCtx = &win->paint;
++    cairo_surface_set_device_scale(pw->back, xUiScale, xUiScale);
++    WindowDrawFrame(win, pw->back, pw->pxW, pw->pxH, pw->pxW / xUiScale,
++                    pw->pxH / xUiScale);
++    cairo_surface_set_device_scale(pw->back, 1, 1);
++
++    xFrameCtx = nullptr;
++    if (getenv("SUMATRA_FRAME_STATS")) {
++        auto stat = scene::Stats(&win->paint);
++        fprintf(stderr, "damage=%.3f blits=%d reject=%d\n",stat.damageFraction,
++            (int)stat.scrollBlits,(int)stat.scrollRejects);
++    }
++    bool presented = false;
++    if (xUseGL && pw->pxW >= 640 && pw->pxH >= 400 &&
++        cairo_surface_get_type(pw->back) == CAIRO_SURFACE_TYPE_XLIB) {
++        cairo_surface_flush(pw->back);
++        cairo_surface_flush(pw->surf);
++        presented = LinuxPresentGL(&pw->glState, gDpy, pw->xwin,
++            cairo_xlib_surface_get_drawable(pw->back), pw->pxW, pw->pxH);
++    }
++    if (presented) {
++        cairo_surface_mark_dirty(pw->surf);
++    } else if (pw->exposed || !xHasDamage || !xUseDamage) {
++        PresentX11Surface(pw->surf, pw->back);
++    } else if (xDamage.w > 0 && xDamage.h > 0) {
++        cairo_t* cr = cairo_create(pw->surf);
++        cairo_rectangle(cr, floor(xDamage.x*xUiScale), floor(xDamage.y*xUiScale),
++                        ceil(xDamage.w*xUiScale)+1, ceil(xDamage.h*xUiScale)+1);
++        cairo_clip(cr);
++        cairo_set_source_surface(cr,pw->back,0,0);
++        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
++        cairo_paint(cr);
++        cairo_destroy(cr);
++        cairo_surface_flush(pw->surf);
++    }
++    pw->exposed = false;
+ #if defined(GPUI_HAVE_X11_NATIVE_OVERLAY)
+     PresentNativeOverlay(pw);
+ #endif
+@@ -284343,6 +284587,8 @@
+ #if defined(GPUI_HAVE_X11_NATIVE_OVERLAY)
+     DestroyNativeOverlay(pw->nativeOverlay);
+ #endif
++    LinuxFreeGL(pw->glState);
++    pw->glState = nullptr;
+     if (pw->back) {
+         cairo_surface_destroy(pw->back);
+         pw->back = nullptr;
+@@ -284662,7 +284908,7 @@
+     return e;
+ }
+ 
+-static FrameExtentsPx PlacementExtents(const WinOpts& opts, XWindow xwin) {
++static FrameExtentsPx PhysicalExtents(const WinOpts& opts, XWindow xwin) {
+     if (!WindowOptsTitled(opts)) {
+         return {};
+     }
+@@ -284676,6 +284922,10 @@
+     return {kBorderGuess, kBorderGuess, kTitleGuess, kBorderGuess};
+ }
+ 
++static FrameExtentsPx PlacementExtents(const WinOpts& opts, XWindow xwin) {
++    auto e = PhysicalExtents(opts, xwin);
++    return {ToDip(e.left), ToDip(e.right), ToDip(e.top), ToDip(e.bottom)};
++}
+ static bool PointerButtonsDown() {
+     XWindow root = 0, child = 0;
+     int rx = 0, ry = 0, wx = 0, wy = 0;
+@@ -284755,7 +285005,18 @@
+ static XiPen gXiPens[kMaxPens];
+ static int gXiPenCount = 0;
+ 
++struct XiWheelAxis {
++    int device, number;
++    bool vertical;
++    double increment, value;
++};
++static XiWheelAxis wheelAxes[64];
++static int wheelCount;
++static unsigned long lastWheelTime;
++static XWindow lastWheelWindow;
++
+ static void XiScanPens() {
++    wheelCount = 0;
+     gXiPenCount = 0;
+     Atom pressure = XInternAtom(gDpy, "Abs Pressure", True);
+     int n = 0;
+@@ -284769,6 +285030,17 @@
+         bool hasPressure = false;
+         for (int k = 0; k < d->num_classes; k++) {
+             XIAnyClassInfo* c = d->classes[k];
++            if (c->type == XIScrollClass && wheelCount < 64) {
++                auto* axis = (XIScrollClassInfo*)c;
++                for (int j = 0; j < d->num_classes; ++j) {
++                    auto* v = (XIValuatorClassInfo*)d->classes[j];
++                    if (v->type == XIValuatorClass && v->number == axis->number && axis->increment) {
++                        wheelAxes[wheelCount++] = {d->deviceid, axis->number,
++                            axis->scroll_type == XIScrollTypeVertical, axis->increment, v->value};
++                        break;
++                    }
++                }
++            }
+             if (c->type == XITouchClass) {
+                 hasTouch = true;
+             }
+@@ -284796,6 +285068,7 @@
+     XIEventMask masks[1 + kMaxPens * 2] = {};
+     int n = 0;
+     if (gXiTouch) {
++        XISetMask(bits[n], XI_Motion);
+         XISetMask(bits[n], XI_TouchBegin);
+         XISetMask(bits[n], XI_TouchUpdate);
+         XISetMask(bits[n], XI_TouchEnd);
+@@ -284907,8 +285180,8 @@
+                   : de->evtype == XI_TouchEnd ? TouchPhase::Ended
+                                               : TouchPhase::Moved;
+         t.pointerId = (uint32_t)de->detail;
+-        t.x = (float)de->event_x;
+-        t.y = (float)de->event_y;
++        t.x = (float)de->event_x / xUiScale;
++        t.y = (float)de->event_y / xUiScale;
+ 
+         t.primary = emulating;
+         t.modifiers = ModsOf((unsigned)de->mods.effective);
+@@ -284927,6 +285200,37 @@
+     }
+     auto* de = (XIDeviceEvent*)cookie->data;
+     switch (cookie->evtype) {
++        case XI_Motion: {
++            float dx = 0, dy = 0;
++            double* values = de->valuators.values;
++            for (int i = 0; i < de->valuators.mask_len * 8; ++i) {
++                if (!XIMaskIsSet(de->valuators.mask, i)) continue;
++                double value = *values++;
++                for (int j = 0; j < wheelCount; ++j) {
++                    auto& a = wheelAxes[j];
++                    if (a.device != de->sourceid || a.number != i) continue;
++                    double delta = (a.value - value) / a.increment;
++                    a.value = value;
++                    if (fabs(delta) <= 12) (a.vertical ? dy : dx) += (float)delta;
++                }
++            }
++            Window* win = FindWindow(app, de->event);
++            unsigned mods = de->mods.effective;
++            if (win && (dx || dy)) {
++                lastWheelTime = de->time;
++                lastWheelWindow = de->event;
++                bool precise = fabsf(dx-roundf(dx)) > .0001f || fabsf(dy-roundf(dy)) > .0001f;
++                float notch = WheelNotchPixels(app);
++                auto in = InputScrollWheel(de->event_x / xUiScale, de->event_y / xUiScale,
++                    dx * notch, dy * notch, precise, ModsOf(mods), TouchPhase::Moved);
++                WindowDispatchInput(win, &in);
++            } else {
++                for (int b = 1; b <= 5 && b < de->buttons.mask_len * 8; ++b)
++                    if (XIMaskIsSet(de->buttons.mask, b)) mods |= Button1Mask << (b-1);
++                XiCoreEvent(app, de, MotionNotify, mods);
++            }
++            break;
++        }
+         case XI_HierarchyChanged:
+             XiRescan(app);
+             break;
+@@ -284986,7 +285290,13 @@
+     }
+     PlatWindow* pw = win->plat;
+     switch (ev->type) {
++#if defined(GPUI_HAVE_XI) && GPUI_HAVE_XI
++        case EnterNotify:
++            if (gXiTouch && wheelCount) XiScanPens();
++            break;
++#endif
+         case Expose:
++            pw->exposed = true;
+             if (ev->xexpose.count == 0) {
+                 win->dirty = true;
+             }
+@@ -285021,15 +285331,15 @@
+             break;
+         case MotionNotify: {
+             if (PenContactCore(win, &gPen, TouchPhase::Moved,
+-                               (uint32_t)ev->xmotion.time, (float)ev->xmotion.x,
+-                               (float)ev->xmotion.y,
++                               (uint32_t)ev->xmotion.time, (float)ev->xmotion.x / xUiScale,
++                               (float)ev->xmotion.y / xUiScale,
+                                ModsOf(ev->xmotion.state))) {
+                 break;
+             }
+             MouseButton held = MouseButton::Left;
+             bool any = PressedButton(ev->xmotion.state, &held);
+             PlatformInput in =
+-                InputMouseMove((float)ev->xmotion.x, (float)ev->xmotion.y, any,
++                InputMouseMove((float)ev->xmotion.x / xUiScale, (float)ev->xmotion.y / xUiScale, any,
+                                held, ModsOf(ev->xmotion.state));
+             WindowDispatchInput(win, &in);
+             SetEdgeCursor(win, ResizeEdge(win, ev->xmotion.x, ev->xmotion.y));
+@@ -285039,7 +285349,7 @@
+             MouseButton held = MouseButton::Left;
+             bool any = PressedButton(ev->xcrossing.state, &held);
+             PlatformInput in =
+-                InputMouseExited((float)ev->xcrossing.x, (float)ev->xcrossing.y,
++                InputMouseExited((float)ev->xcrossing.x / xUiScale, (float)ev->xcrossing.y / xUiScale,
+                                  any, held, ModsOf(ev->xcrossing.state));
+             WindowDispatchInput(win, &in);
+ 
+@@ -285047,12 +285357,15 @@
+             break;
+         }
+         case ButtonPress: {
+-            float x = (float)ev->xbutton.x;
+-            float y = (float)ev->xbutton.y;
++            float x = (float)ev->xbutton.x / xUiScale;
++            float y = (float)ev->xbutton.y / xUiScale;
+             unsigned b = ev->xbutton.button;
+             Modifiers mods = ModsOf(ev->xbutton.state);
+ 
+             if (b >= Button4 && b <= 7) {
++#if defined(GPUI_HAVE_XI) && GPUI_HAVE_XI
++                if (lastWheelWindow == xwin && lastWheelTime == ev->xbutton.time) break;
++#endif
+                 float notch = WheelNotchPixels(win->app);
+                 float dx = b == 6 ? notch : b == 7 ? -notch : 0.f;
+                 float dy = b == Button4 ? notch : b == Button5 ? -notch : 0.f;
+@@ -285131,13 +285444,13 @@
+             }
+             if (button == MouseButton::Left &&
+                 PenContactCore(win, &gPen, TouchPhase::Ended,
+-                               (uint32_t)ev->xbutton.time, (float)ev->xbutton.x,
+-                               (float)ev->xbutton.y,
++                               (uint32_t)ev->xbutton.time, (float)ev->xbutton.x / xUiScale,
++                               (float)ev->xbutton.y / xUiScale,
+                                ModsOf(ev->xbutton.state))) {
+                 break;
+             }
+             PlatformInput in = InputMouseUp(
+-                button, (float)ev->xbutton.x, (float)ev->xbutton.y,
++                button, (float)ev->xbutton.x / xUiScale, (float)ev->xbutton.y / xUiScale,
+                 ModsOf(ev->xbutton.state), WindowCurrentClickCount(win));
+             WindowDispatchInput(win, &in);
+             break;
+@@ -285225,7 +285538,7 @@
+ }
+ 
+ float WindowScaleFactor(Window*) {
+-    return 1;
++    return xUiScale;
+ }
+ 
+ static bool CaptureFrameRect(Window* w, int* x, int* y) {
+@@ -285342,7 +285655,7 @@
+     if (!XTranslateCoordinates(gDpy, xwin, gRoot, 0, 0, &x, &y, &child)) {
+         return {};
+     }
+-    return {x, y, attr.width, attr.height};
++    return {ToDip(x), ToDip(y), ToDip(attr.width), ToDip(attr.height)};
+ }
+ 
+ ScreenBounds WindowFrameBounds(Window* win) {
+@@ -285368,13 +285681,13 @@
+     int h = std::max(outer.h - e.top - e.bottom, 1);
+ 
+     if (!win->opts.resizable) {
+-        SetFixedSizeHints(xwin, w, h);
++        SetFixedSizeHints(xwin, ToPixel(w), ToPixel(h));
+     }
+     win->plat->requested = outer;
+     win->plat->settling = true;
+     win->plat->settleCount = 0;
+-    XMoveResizeWindow(gDpy, xwin, outer.x + e.left, outer.y + e.top,
+-                      (unsigned)w, (unsigned)h);
++    XMoveResizeWindow(gDpy, xwin, ToPixel(outer.x + e.left), ToPixel(outer.y + e.top),
++                      (unsigned)ToPixel(w), (unsigned)ToPixel(h));
+     XFlush(gDpy);
+ }
+ 
+@@ -285393,7 +285706,7 @@
+     if (!gDpy) {
+         return {};
+     }
+-    return {0, 0, DisplayWidth(gDpy, gScreen), DisplayHeight(gDpy, gScreen)};
++    return {0, 0, ToDip(DisplayWidth(gDpy, gScreen)), ToDip(DisplayHeight(gDpy, gScreen))};
+ }
+ 
+ ScreenBounds WindowDisplayVisibleBounds(Window* win) {
+@@ -285403,7 +285716,7 @@
+     }
+     ScreenBounds r;
+     X11WorkArea(&r.x, &r.y, &r.w, &r.h);
+-    return r;
++    return {ToDip(r.x), ToDip(r.y), ToDip(r.w), ToDip(r.h)};
+ }
+ 
+ static XWindow TopLevelOf(XWindow xwin) {
+@@ -285583,14 +285896,14 @@
+     hints.flags &= ~(PMinSize | PMaxSize);
+     if (mn.w > 0 && mn.h > 0) {
+         hints.flags |= PMinSize;
+-        hints.min_width = (int)mn.w;
+-        hints.min_height = (int)mn.h;
++        hints.min_width = ToPixel((int)mn.w);
++        hints.min_height = ToPixel((int)mn.h);
+     }
+     if (mx.w > 0 || mx.h > 0) {
+         constexpr int kUnbounded = 1 << 20;
+         hints.flags |= PMaxSize;
+-        hints.max_width = mx.w > 0 ? (int)mx.w : kUnbounded;
+-        hints.max_height = mx.h > 0 ? (int)mx.h : kUnbounded;
++        hints.max_width = mx.w > 0 ? ToPixel((int)mx.w) : kUnbounded;
++        hints.max_height = mx.h > 0 ? ToPixel((int)mx.h) : kUnbounded;
+     }
+     XSetWMNormalHints(gDpy, xwin, &hints);
+     XFlush(gDpy);
+@@ -285980,7 +286293,8 @@
+ 
+     int wx = 0, wy = 0, sw = 0, sh = 0;
+     X11WorkArea(&wx, &wy, &sw, &sh);
+-    WindowClampToDisplay(&dipW, &dipH, sw, sh);
++    WindowClampToDisplay(&dipW, &dipH, ToDip(sw), ToDip(sh));
++    dipW = ToPixel(dipW); dipH = ToPixel(dipH);
+ 
+     int x = wx + (sw - dipW) / 2;
+     int y = wy + (sh - dipH) / 2;
+@@ -285994,6 +286308,7 @@
+         dipH = std::max(opts.bounds.h - e.top - e.bottom, 1);
+     }
+ 
++    if (placed) { x = ToPixel(x); y = ToPixel(y); dipW = ToPixel(dipW); dipH = ToPixel(dipH); }
+     auto* pw = new PlatWindow();
+     pw->pxW = dipW;
+     pw->pxH = dipH;
+@@ -286001,7 +286316,7 @@
+     XSetWindowAttributes attrs = {};
+     attrs.background_pixel = BlackPixel(gDpy, gScreen);
+     attrs.event_mask = ExposureMask | KeyPressMask | KeyReleaseMask |
+-                       ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
++                       ButtonPressMask | ButtonReleaseMask | PointerMotionMask | EnterWindowMask |
+                        LeaveWindowMask | StructureNotifyMask |
+                        PropertyChangeMask | FocusChangeMask;
+     pw->xwin = XCreateWindow(gDpy, gRoot, x, y, (unsigned)dipW, (unsigned)dipH,

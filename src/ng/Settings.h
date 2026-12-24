@@ -1247,6 +1247,22 @@ struct Settings {
     // width of the favorites / bookmarks sidebar in screen pixels, as last
     // resized (0 means the default)
     int sidebarDx;
+    // Smooth scroll response rate per second, 10 to 120. 24 restores the
+    // original timing
+    int smoothScrollRate;
+    // Present XRender pixmaps through OpenGL on Linux. Restart to apply
+    bool useOpenGL;
+    // Skip animation for whole wheel steps on Linux
+    bool directWheel;
+    // Use X11 server pixmaps for compositing and caching on Linux. Restart
+    // to apply
+    bool useXRender;
+    // Retain unchanged regions on Linux. Restart to apply
+    bool partialRedraw;
+    // Linux UI scale in percent, 100 to 300. Restart to apply
+    int uiScalePercent;
+    // Linux mouse wheel lines per notch, 1 to 20. Restart to apply
+    int wheelScrollLines;
     // distance, in screen pixels at 96 DPI, scrolled by an arrow-key press
     // or one mouse-wheel line; values below 1 use 16
     int scrollLineAmount;

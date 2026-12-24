@@ -10,7 +10,7 @@
 //   bun cmd/ng-build.ts -dbg -clean -v        # wipe output dir first, echo commands
 //   bun cmd/ng-build.ts -all -rel             # every target for this platform
 
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { mkdirSync, writeFileSync, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { cpus } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { emsdkRoots, findToolchain, hostPlatform, type Platform } from "./helper/ng-toolchain";
@@ -260,6 +260,19 @@ async function main(): Promise<void> {
   console.log(`${tc.label} -> out/${outDirName(plat, flags)} (${cpus().length} jobs), ver ${ngVersion(flags.rev).ver}`);
   if (flags.clean) cleanOutDir(plat, flags);
   stageShared(outDir(plat, flags));
+
+  // Keep the vendored GPUI tree intact. Only Linux needs the X11 changes.
+  if (plat === "linux") {
+    const dir = join(root, "out/local");
+    const source = join(dir, "gpui.cpp");
+    mkdirSync(dir, { recursive: true });
+    const patched = Bun.spawnSync(
+      ["patch", "--batch", "-s", "-o", "-", "ext/gpui/gpui.cpp", "cmd/helper/linux-ui.patch"],
+      { cwd: root, stdout: "pipe", stderr: "pipe" },
+    );
+    if (patched.exitCode !== 0) fail("GPUI Linux patch failed: " + patched.stderr.toString());
+    if (!existsSync(source) || !readFileSync(source).equals(patched.stdout)) writeFileSync(source, patched.stdout);
+  }
 
   if (targets.some((t) => t.embedded || depsOf(t, fail).some((d) => d.embedded))) {
     // The .wasm is a download, so it carries no manual: help opens the
